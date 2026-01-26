@@ -126,15 +126,14 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const { scene: legoMesh } = AssetManager.getGLTF('lego')!;
-      legoMesh.position.set(0, 1, -2);
+      legoMesh.position.copy(camera.position);
       legoMesh.scale.setScalar(1);
       legoMesh.rotateY(Math.PI);
-      // Change color of first cloth mesh if available
+      // Change color of cloth mesh if available
       if (selectedColor) {
         legoMesh.traverse((child: any) => {
-          if (child.isMesh && child.material && child.material instanceof MeshBasicMaterial) {
+          if (child.isMesh && child.material && child.material.color) {
             child.material.color.set(selectedColor);
-            return;
           }
         });
       }
@@ -144,7 +143,7 @@ document.addEventListener("DOMContentLoaded", () => {
         legoMesh.position.set(world.player.position.x, world.player.position.y, world.player.position.z-0.5);
         requestAnimationFrame(logCameraPosition);
       }
-      // logCameraPosition();
+      logCameraPosition();
       console.log("World created with mode:", legoMesh);
 
       const webxrLogoTexture = AssetManager.getTexture("webxr")!;
