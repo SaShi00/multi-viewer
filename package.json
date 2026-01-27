@@ -4,13 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "concurrently \"vite\" \"npm run server\"",
     "build": "vite build",
     "preview": "vite preview",
     "server": "node server/index.mjs"
   },
   "dependencies": {
     "@iwsdk/core": "0.2.2",
+    "selfsigned": "^1.10.14",
     "three": "npm:super-three@0.177.0",
     "ws": "^8.18.0"
   },
@@ -19,6 +20,7 @@
     "@iwsdk/vite-plugin-iwer": "0.2.2",
     "@iwsdk/vite-plugin-uikitml": "0.2.2",
     "@types/three": "^0.178.1",
+    "concurrently": "^9.2.1",
     "typescript": "^5.5.0",
     "vite": "^7.1.4",
     "vite-plugin-mkcert": "^1.17.0"

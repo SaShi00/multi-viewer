@@ -1,6 +1,9 @@
-import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
+import https from "node:https";
+import fs from "node:fs";
+import os from "node:os";
+import selfsigned from "selfsigned";
 
 const PORT = Number(process.env.PRESENCE_PORT ?? process.env.PORT ?? 9001);
 const MAX_NAME_LENGTH = Number(process.env.MAX_NAME_LENGTH ?? 32);
@@ -17,7 +20,43 @@ const defaultTransform = Object.freeze({
 
 let sharedTransform = cloneTransform(defaultTransform);
 
-const httpServer = createServer((req, res) => {
+const HOST = process.env.PRESENCE_HOST ?? process.env.HOST ?? "0.0.0.0";
+
+function loadPemFromEnvOrFile(value) {
+  if (!value) return null;
+  if (value.includes("-----BEGIN")) return value;
+  try {
+    if (fs.existsSync(value)) return fs.readFileSync(value, "utf8");
+  } catch (e) {
+    // ignore and fallback
+  }
+  return null;
+}
+
+function createOrLoadCert(host) {
+  const keyEnv = process.env.PRESENCE_SSL_KEY ?? null;
+  const certEnv = process.env.PRESENCE_SSL_CERT ?? null;
+
+  let key = loadPemFromEnvOrFile(keyEnv);
+  let cert = loadPemFromEnvOrFile(certEnv);
+
+  if (!key || !cert) {
+    const commonName = host === "0.0.0.0" ? "localhost" : host;
+    console.log("No valid TLS key/cert found. Generating self-signed certificate for development...");
+    const pems = selfsigned.generate(
+      [{ name: "commonName", value: commonName }],
+      { days: 365, keySize: 2048 }
+    );
+    key = pems.private;
+    cert = pems.cert;
+  }
+
+  return { key, cert };
+}
+
+const { key, cert } = createOrLoadCert(HOST);
+
+const httpsServer = https.createServer({ key, cert }, (req, res) => {
   res.writeHead(200, { "content-type": "application/json" });
   res.end(
     JSON.stringify({
@@ -29,7 +68,7 @@ const httpServer = createServer((req, res) => {
   );
 });
 
-const wss = new WebSocketServer({ server: httpServer });
+const wss = new WebSocketServer({ server: httpsServer });
 
 const clients = new Map();
 let currentGrabber = null;
@@ -250,6 +289,20 @@ wss.on("connection", (socket) => {
   });
 });
 
-httpServer.listen(PORT, () => {
-  console.log(`Presence server listening on http://localhost:${PORT}`);
+httpsServer.listen(PORT, HOST, () => {
+  const boundHost = HOST === "0.0.0.0" ? "0.0.0.0 (all interfaces)" : HOST;
+  console.log(`Presence server listening on https://${boundHost}:${PORT}`);
+
+  if (HOST === "0.0.0.0") {
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+      for (const iface of ifaces[name]) {
+        if (iface.family === "IPv4" && !iface.internal) {
+          console.log(` - accessible at https://${iface.address}:${PORT}`);
+        }
+      }
+    }
+  } else {
+    console.log(` - wss URL: wss://${HOST}:${PORT}`);
+  }
 });

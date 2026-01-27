@@ -10,7 +10,7 @@ export default defineConfig({
     mkcert(),
     injectIWER({
       device: "metaQuest3",
-      activation: "localhost",
+      activation: /192\.168\.138\.37/, // Example IP address for local network activation
       verbose: true,
     }),
 
@@ -19,7 +19,19 @@ export default defineConfig({
       level: "medium",
     }),
   ],
-  server: { host: "0.0.0.0", port: 8081, open: true },
+  server: { 
+    host: "0.0.0.0", 
+    port: 8081, 
+    open: true,
+    proxy: {
+      '/presence': {
+        target: 'https://localhost:9001',
+        ws: true,
+        changeOrigin: true,
+        secure: false,
+      }
+    }
+  },
   build: {
     outDir: "dist",
     sourcemap: process.env.NODE_ENV !== "production",

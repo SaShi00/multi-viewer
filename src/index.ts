@@ -223,12 +223,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const wsUrl =
       (import.meta.env.VITE_PRESENCE_WS as string | undefined) ??
-      `ws://${window.location.hostname}:9001`;
+      `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.hostname}:${window.location.port}/presence`;
     updatePresenceStatus("Connecting...");
     const socket = new WebSocket(wsUrl);
     presenceSocket = socket;
 
+    const connectTimeout = setTimeout(() => {
+      if (socket.readyState === WebSocket.CONNECTING) {
+        socket.close();
+        updatePresenceStatus("Connection timeout");
+      }
+    }, 5000);
+
     socket.addEventListener("open", () => {
+      clearTimeout(connectTimeout);
       updatePresenceStatus("Live");
       if (!currentUserName) return;
       socket.send(
@@ -256,12 +264,14 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     socket.addEventListener("close", () => {
+      clearTimeout(connectTimeout);
       updatePresenceStatus("Disconnected, retrying...");
       presenceSocket = null;
       schedulePresenceReconnect();
     });
 
     socket.addEventListener("error", () => {
+      clearTimeout(connectTimeout);
       updatePresenceStatus("Unable to reach presence server");
     });
   }
