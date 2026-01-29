@@ -1,3 +1,21 @@
+/// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+  readonly VITE_PRESENCE_RTC_CHANNEL: string | undefined;
+  readonly VITE_PRESENCE_WS: string | undefined;
+  readonly VITE_PRESENCE_ICE: string | undefined;
+  // Add other VITE_ prefixed environment variables here as needed
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+
+const DEFAULT_CLIENT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+];
+
 // Show only two buttons at start, create world after user clicks
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -8,11 +26,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const presencePanel = document.getElementById("presence-panel");
   const presenceList = document.getElementById("presence-list");
   const presenceStatus = document.getElementById("presence-status");
+  const RTC_CHANNEL_LABEL = (import.meta.env.VITE_PRESENCE_RTC_CHANNEL as string | undefined) ?? "presence";
+  const RTC_CONFIGURATION: RTCConfiguration = {
+    iceServers: parseIceServers((import.meta.env.VITE_PRESENCE_ICE as string | undefined) ?? ""),
+  };
+  const dataDecoder = new TextDecoder();
 
   let userMode: "ar" = "ar";
   let currentUserName: string | null = null;
   let presenceSocket: WebSocket | null = null;
   let presenceReconnectTimer: number | null = null;
+  let rtcPeer: RTCPeerConnection | null = null;
+  let rtcChannel: RTCDataChannel | null = null;
+  let rtcReconnectTimer: number | null = null;
+  let rtcNegotiationInFlight = false;
+  let pendingServerCandidates: RTCIceCandidateInit[] = [];
   type SharedTransform = {
     position: [number, number, number];
     rotation: [number, number, number, number];
@@ -127,19 +155,19 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function maybeBroadcastTransform(transform: SharedTransform) {
-    if (!presenceSocket || presenceSocket.readyState !== WebSocket.OPEN) return;
     if (!currentUserName) return;
     const now = performance.now();
     if (now - lastTransformSentAt < TRANSFORM_BROADCAST_MS) return;
     if (transformsEqual(transform, lastBroadcastTransform)) return;
-    presenceSocket.send(
-      JSON.stringify({
-        type: "transform:update",
-        position: transform.position,
-        rotation: transform.rotation,
-        scale: transform.scale,
-      })
-    );
+    const delivered = sendRealtimeMessage({
+      type: "transform:update",
+      position: transform.position,
+      rotation: transform.rotation,
+      scale: transform.scale,
+    });
+    if (!delivered) {
+      return;
+    }
     lastBroadcastTransform = cloneTransform(transform);
     lastTransformSentAt = now;
   }
@@ -198,12 +226,248 @@ document.addEventListener("DOMContentLoaded", () => {
     presenceList.appendChild(fragment);
   }
 
+  function handlePresencePayload(payload: unknown) {
+    if (!payload || typeof payload !== "object") return;
+    const data = payload as Record<string, unknown>;
+    if (data.type === "participants" && Array.isArray(data.users)) {
+      renderPresence(data.users as string[]);
+      return;
+    }
+    if (data.type === "transform") {
+      const normalized = normalizeIncomingTransform((data as { transform?: unknown }).transform);
+      if (normalized) {
+        syncTransformFromServer(normalized);
+      }
+      return;
+    }
+    if (data.type === "error" && typeof data.message === "string") {
+      updatePresenceStatus(data.message as string);
+    }
+  }
+
   function schedulePresenceReconnect() {
     if (presenceReconnectTimer !== null) return;
     presenceReconnectTimer = window.setTimeout(() => {
       presenceReconnectTimer = null;
       connectPresence();
     }, 2500);
+  }
+
+  function sendRealtimeMessage(message: Record<string, unknown>) {
+    const serialized = JSON.stringify(message);
+    if (rtcChannel && rtcChannel.readyState === "open") {
+      rtcChannel.send(serialized);
+      return true;
+    }
+    if (presenceSocket && presenceSocket.readyState === WebSocket.OPEN) {
+      presenceSocket.send(serialized);
+      return true;
+    }
+    return false;
+  }
+
+  function supportsWebRTC() {
+    return typeof RTCPeerConnection !== "undefined" && window.isSecureContext;
+  }
+
+  function scheduleRtcReconnect(delay = 1500) {
+    if (rtcReconnectTimer !== null) return;
+    if (!presenceSocket || presenceSocket.readyState !== WebSocket.OPEN) return;
+    rtcReconnectTimer = window.setTimeout(() => {
+      rtcReconnectTimer = null;
+      ensureRtcConnection();
+    }, delay);
+  }
+
+  async function ensureRtcConnection() {
+    if (!supportsWebRTC()) return;
+    if (!presenceSocket || presenceSocket.readyState !== WebSocket.OPEN) return;
+    if (rtcPeer || rtcNegotiationInFlight) return;
+
+    if (rtcReconnectTimer !== null) {
+      window.clearTimeout(rtcReconnectTimer);
+      rtcReconnectTimer = null;
+    }
+
+    pendingServerCandidates = [];
+    rtcNegotiationInFlight = true;
+
+    rtcPeer = new RTCPeerConnection(RTC_CONFIGURATION);
+
+    rtcPeer.addEventListener("icecandidate", (event) => {
+      if (event.candidate && presenceSocket?.readyState === WebSocket.OPEN) {
+        presenceSocket.send(
+          JSON.stringify({ type: "rtc:candidate", candidate: event.candidate })
+        );
+      }
+    });
+
+    rtcPeer.addEventListener("connectionstatechange", () => {
+      if (!rtcPeer) return;
+      if (rtcPeer.connectionState === "connected") {
+        rtcNegotiationInFlight = false;
+      }
+      if (
+        rtcPeer.connectionState === "failed" ||
+        rtcPeer.connectionState === "disconnected"
+      ) {
+        console.warn("RTC connection lost, retrying...");
+        teardownRtc();
+        scheduleRtcReconnect();
+      }
+    });
+
+    rtcChannel = rtcPeer.createDataChannel(RTC_CHANNEL_LABEL, { ordered: true });
+    rtcChannel.binaryType = "arraybuffer";
+    setupRtcChannel(rtcChannel);
+
+    try {
+      const offer = await rtcPeer.createOffer();
+      await rtcPeer.setLocalDescription(offer);
+      presenceSocket.send(JSON.stringify({ type: "rtc:offer", sdp: offer }));
+    } catch (error) {
+      console.error("Failed to start RTC negotiation", error);
+      teardownRtc();
+    }
+  }
+
+  function setupRtcChannel(channel: RTCDataChannel) {
+    channel.addEventListener("open", () => {
+      updatePresenceStatus("Live (RTC)");
+    });
+
+    channel.addEventListener("close", () => {
+      if (rtcChannel === channel) {
+        rtcChannel = null;
+      }
+      if (presenceSocket?.readyState === WebSocket.OPEN) {
+        updatePresenceStatus("Live");
+        scheduleRtcReconnect();
+      }
+    });
+
+    channel.addEventListener("error", (event) => {
+      console.warn("RTC data channel error", event);
+    });
+
+    channel.addEventListener("message", (event) => {
+      const decoded = decodeRealtimeData(event.data);
+      if (!decoded) return;
+      try {
+        const parsed = JSON.parse(decoded);
+        handlePresencePayload(parsed);
+      } catch (error) {
+        console.error("RTC payload error", error);
+      }
+    });
+  }
+
+  async function handleRtcAnswer(description: RTCSessionDescriptionInit | null) {
+    if (!description || !rtcPeer) return;
+    try {
+      await rtcPeer.setRemoteDescription(description);
+      rtcNegotiationInFlight = false;
+      await flushPendingServerCandidates();
+    } catch (error) {
+      console.error("Failed to apply RTC answer", error);
+      teardownRtc();
+      scheduleRtcReconnect();
+    }
+  }
+
+  async function flushPendingServerCandidates() {
+    if (!rtcPeer?.remoteDescription) return;
+    const candidates = [...pendingServerCandidates];
+    pendingServerCandidates = [];
+    for (const candidate of candidates) {
+      try {
+        await rtcPeer.addIceCandidate(candidate);
+      } catch (error) {
+        console.error("Failed to add pending ICE candidate", error);
+      }
+    }
+  }
+
+  async function handleRtcCandidateFromServer(candidate: RTCIceCandidateInit | null) {
+    if (!candidate) return;
+    if (!rtcPeer || !rtcPeer.remoteDescription) {
+      pendingServerCandidates.push(candidate);
+      return;
+    }
+    try {
+      await rtcPeer.addIceCandidate(candidate);
+    } catch (error) {
+      console.error("Failed to add ICE candidate", error);
+    }
+  }
+
+  function handleRtcSignal(payload: unknown) {
+    if (!payload || typeof payload !== "object") return false;
+    const data = payload as Record<string, unknown>;
+    if (data.type === "rtc:answer" && data.sdp) {
+      Promise.resolve(handleRtcAnswer(data.sdp as RTCSessionDescriptionInit)).catch((error) => {
+        console.error("RTC answer handling failed", error);
+      });
+      return true;
+    }
+    if (data.type === "rtc:candidate") {
+      Promise.resolve(
+        handleRtcCandidateFromServer(data.candidate as RTCIceCandidateInit | null)
+      ).catch((error) => {
+        console.error("ICE candidate handling failed", error);
+      });
+      return true;
+    }
+    if (data.type === "rtc:error") {
+      if (typeof data.message === "string") {
+        updatePresenceStatus(data.message as string);
+      }
+      teardownRtc();
+      scheduleRtcReconnect();
+      return true;
+    }
+    return false;
+  }
+
+  function decodeRealtimeData(data: unknown) {
+    if (typeof data === "string") {
+      return data;
+    }
+    if (data instanceof ArrayBuffer) {
+      return dataDecoder.decode(data);
+    }
+    if (ArrayBuffer.isView(data)) {
+      const view = data as ArrayBufferView;
+      return dataDecoder.decode(
+        view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength)
+      );
+    }
+    return null;
+  }
+
+  function teardownRtc() {
+    if (rtcChannel) {
+      try {
+        rtcChannel.close();
+      } catch (error) {
+        console.warn("Error closing RTC channel", error);
+      }
+      rtcChannel = null;
+    }
+    if (rtcPeer) {
+      try {
+        rtcPeer.close();
+      } catch (error) {
+        console.warn("Error closing RTC peer", error);
+      }
+      rtcPeer = null;
+    }
+    pendingServerCandidates = [];
+    rtcNegotiationInFlight = false;
+    if (rtcReconnectTimer !== null) {
+      window.clearTimeout(rtcReconnectTimer);
+      rtcReconnectTimer = null;
+    }
   }
 
   function connectPresence() {
@@ -214,6 +478,8 @@ document.addEventListener("DOMContentLoaded", () => {
         presenceSocket.send(
           JSON.stringify({ type: "login", name: currentUserName })
         );
+        sendRealtimeMessage({ type: "transform:request" });
+        ensureRtcConnection();
         return;
       }
       if (presenceSocket.readyState === WebSocket.CONNECTING) {
@@ -242,22 +508,17 @@ document.addEventListener("DOMContentLoaded", () => {
       socket.send(
         JSON.stringify({ type: "login", name: currentUserName })
       );
-      socket.send(JSON.stringify({ type: "transform:request" }));
+      sendRealtimeMessage({ type: "transform:request" });
+      ensureRtcConnection();
     });
 
     socket.addEventListener("message", (event) => {
       try {
         const payload = JSON.parse(event.data as string);
-        if (payload?.type === "participants" && Array.isArray(payload.users)) {
-          renderPresence(payload.users);
-        } else if (payload?.type === "transform") {
-          const normalized = normalizeIncomingTransform(payload.transform);
-          if (normalized) {
-            syncTransformFromServer(normalized);
-          }
-        } else if (payload?.type === "error" && typeof payload.message === "string") {
-          updatePresenceStatus(payload.message);
+        if (handleRtcSignal(payload)) {
+          return;
         }
+        handlePresencePayload(payload);
       } catch (error) {
         console.error("Presence payload error", error);
       }
@@ -266,6 +527,7 @@ document.addEventListener("DOMContentLoaded", () => {
     socket.addEventListener("close", () => {
       clearTimeout(connectTimeout);
       updatePresenceStatus("Disconnected, retrying...");
+      teardownRtc();
       presenceSocket = null;
       schedulePresenceReconnect();
     });
@@ -273,6 +535,7 @@ document.addEventListener("DOMContentLoaded", () => {
     socket.addEventListener("error", () => {
       clearTimeout(connectTimeout);
       updatePresenceStatus("Unable to reach presence server");
+      teardownRtc();
     });
   }
 
@@ -391,6 +654,22 @@ import {
   LocomotionEnvironment,
   createSystem,
 } from "@iwsdk/core";
+
+function parseIceServers(raw: string): RTCIceServer[] {
+  if (!raw) {
+    return [...DEFAULT_CLIENT_ICE_SERVERS];
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length) {
+      return parsed as RTCIceServer[];
+    }
+    console.warn("VITE_PRESENCE_ICE must be a JSON array; using defaults.");
+  } catch (error) {
+    console.warn("Unable to parse VITE_PRESENCE_ICE. Using defaults instead.", error);
+  }
+  return [...DEFAULT_CLIENT_ICE_SERVERS];
+}
 
 const assets: AssetManifest = {
   pile: {

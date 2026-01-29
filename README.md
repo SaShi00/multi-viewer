@@ -51,3 +51,5 @@ This can communicate between laptop and vr headset for debug
 5. `adb reverse --remove-all` # disconnect
 
  adb reverse tcp:8082 tcp:8082
+
+ scp file pi@adress:/home/.../
