@@ -34,6 +34,16 @@ document.addEventListener("DOMContentLoaded", () => {
   let lastBroadcastTransform: SharedTransform = cloneTransform(DEFAULT_TRANSFORM);
   let pileMesh: Object3D | null = null;
   let lastTransformSentAt = 0;
+  let userRole: "host" | "guest" | null = null;
+  let hitTestSource: any = null;
+  let reticleMesh: Mesh | null = null;
+  let pendingAnchorPose: any = null;    // pose snapshot captured when A button pressed
+  let placingAnchor = false;            // true while async placement is in flight
+  let anchorRestored = false;
+  let lastAnchorPose: any = null;       // cleared when hit-test loses the surface
+  let lastKnownGoodPose: any = null;    // last valid pose, never cleared mid-session
+  let xrManager: any = null;
+  let anchorButtonPressed = false;      // track if A button is currently held
 
   function cloneTransform(transform: SharedTransform): SharedTransform {
     return {
@@ -257,6 +267,20 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         } else if (payload?.type === "error" && typeof payload.message === "string") {
           updatePresenceStatus(payload.message);
+        } else if (payload?.type === "role") {
+          userRole = payload.role === "host" ? "host" : "guest";
+          console.log(`[presence] assigned role: ${userRole}`);
+          if (userRole === "host") {
+            console.log("[anchor] you are the host — point at the floor and squeeze the trigger to place the anchor");
+          }
+        } else if (payload?.type === "anchor") {
+          if (!payload.anchor) {
+            console.log("[anchor] anchor was reset by the server");
+            anchorRestored = false;
+          } else if (typeof payload.anchor.uuid === "string" && userRole === "guest" && !anchorRestored) {
+            console.log(`[anchor] received anchor from host (${payload.anchor.hostName}) — UUID: ${payload.anchor.uuid}`);
+            tryRestoreAnchor(payload.anchor.uuid);
+          }
         }
       } catch (error) {
         console.error("Presence payload error", error);
@@ -339,6 +363,37 @@ document.addEventListener("DOMContentLoaded", () => {
         .createTransformEntity(floor)
         .addComponent(LocomotionEnvironment, { type: EnvironmentType.STATIC });
 
+      const reticleGeom = new RingGeometry(0.08, 0.12, 32);
+      reticleGeom.rotateX(-Math.PI / 2);
+      const reticleMat = new MeshBasicMaterial({ color: 0x00ffcc, transparent: true, opacity: 0.85, side: 2 });
+      reticleMesh = new Mesh(reticleGeom, reticleMat);
+      reticleMesh.visible = false;
+      world.createTransformEntity(reticleMesh);
+
+      xrManager = (world as any).renderer.xr;
+
+      xrManager.addEventListener("sessionstart", async () => {
+        const session = xrManager.getSession();
+        if (!session) return;
+
+        if (session.requestHitTestSource) {
+          const viewerSpace = await session.requestReferenceSpace("viewer");
+          hitTestSource = await session.requestHitTestSource({ space: viewerSpace });
+          console.log("[anchor] hit-test source ready");
+        }
+      });
+
+      xrManager.addEventListener("sessionend", () => {
+        hitTestSource?.cancel();
+        hitTestSource = null;
+        anchorRestored = false;
+        placingAnchor = false;
+        pendingAnchorPose = null;
+        lastAnchorPose = null;
+        lastKnownGoodPose = null;
+        anchorButtonPressed = false;
+      });
+
       const { scene: gltfPile } = AssetManager.getGLTF("pile")!;
       pileMesh = gltfPile;
       applyTransformToMesh(syncedTransform, gltfPile);
@@ -368,12 +423,149 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       world.registerSystem(PileSystem);
+
+      class AnchorSystem extends createSystem({}) {
+        update() {
+          if (!hitTestSource) return;
+          const frame = xrManager.getFrame();
+          if (!frame) return;
+          const refSpace = xrManager.getReferenceSpace();
+          if (!refSpace) return;
+
+          const results = frame.getHitTestResults(hitTestSource);
+          if (results.length > 0) {
+            const pose = results[0].getPose(refSpace);
+            if (pose) {
+              lastAnchorPose = pose.transform;
+              lastKnownGoodPose = pose.transform; // keep even when surface is briefly lost
+              if (reticleMesh) {
+                // Hide reticle once anchor is confirmed or placement is in flight
+                reticleMesh.visible = userRole === "host" && !anchorRestored && !placingAnchor;
+                reticleMesh.position.setFromMatrixPosition(new Matrix4().fromArray(pose.transform.matrix));
+                const q = pose.transform.orientation;
+                (reticleMesh as any).quaternion.set(q.x, q.y, q.z, q.w);
+              }
+            }
+          } else {
+            if (reticleMesh) reticleMesh.visible = false;
+            lastAnchorPose = null;
+          }
+
+          // Check A button (button 4) on right controller for anchor placement
+          if (userRole === "host" && !anchorRestored && !placingAnchor) {
+            const inputSources = frame.session.inputSources;
+            let foundRightController = false;
+            for (const inputSource of inputSources) {
+              if (inputSource.gamepad && inputSource.handedness === "right") {
+                foundRightController = true;
+                // Button 4 is the A button on the right controller
+                const aButtonPressed = inputSource.gamepad.buttons[4]?.pressed ?? false;
+                if (aButtonPressed && !anchorButtonPressed) {
+                  // Button just pressed (transition from unpressed to pressed)
+                  console.log("[anchor] A button pressed ✓ — will place anchor at current reticle position");
+                  presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] A button pressed by ${currentUserName}` }));
+                  if (lastKnownGoodPose) {
+                    pendingAnchorPose = lastKnownGoodPose;
+                    placingAnchor = true;
+                    console.log("[anchor] ✓ placement triggered — creating anchor");
+                    presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] placement triggered, pose available` }));
+                  } else {
+                    console.warn("[anchor] ✗ A button ignored — no floor surface detected yet, look at the floor first");
+                    presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] A button pressed but NO FLOOR DETECTED (lastKnownGoodPose is null)` }));
+                  }
+                }
+                anchorButtonPressed = aButtonPressed;
+              }
+            }
+            if (!foundRightController && inputSources.length === 0) {
+              console.warn("[anchor] ⚠ No controllers detected yet");
+            }
+          }
+
+          // Use the pose snapshotted at button press time, not the current hit-test result
+          if (pendingAnchorPose && userRole === "host" && !anchorRestored) {
+            const poseToPlace = pendingAnchorPose;
+            pendingAnchorPose = null;
+            placeAnchor(frame, refSpace, poseToPlace);
+          }
+        }
+      }
+      world.registerSystem(AnchorSystem);
+
+      async function placeAnchor(frame: any, refSpace: any, poseTransform: any) {
+        console.log(`[anchor] ▶ creating anchor at pose: pos=(${poseTransform.position.x?.toFixed(2)}, ${poseTransform.position.y?.toFixed(2)}, ${poseTransform.position.z?.toFixed(2)})`);
+        presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] placeAnchor called by ${currentUserName}` }));
+        try {
+          console.log("[anchor]   → creating XRRigidTransform...");
+          presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] Creating XRRigidTransform...` }));
+          const pose = new XRRigidTransform(poseTransform.position, poseTransform.orientation);
+          console.log("[anchor]   → calling frame.createAnchor()...");
+          presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] About to call frame.createAnchor(pose, refSpace)...` }));
+          const anchor = await (frame as any).createAnchor(pose, refSpace);
+          console.log("[anchor]   → anchor created, requesting persistent anchor...");
+          presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] Anchor created, checking for persistent anchor support...` }));
+
+          let uuid: string;
+          if (typeof (anchor as any).requestPersistentAnchor === "function") {
+            console.log("[anchor]   → calling requestPersistentAnchor()...");
+            uuid = await (anchor as any).requestPersistentAnchor();
+            console.log(`[anchor] ✓ Persistent anchor created with UUID: ${uuid}`);
+          } else {
+            console.log("[anchor] ⚠ Persistent anchors not supported on this device, using session-local anchor");
+            // Generate a local UUID for this session (won't persist across sessions)
+            uuid = `local-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+            console.log(`[anchor] ✓ Using session-local anchor UUID: ${uuid}`);
+          }
+
+          anchorRestored = true;
+          placingAnchor = false;
+          if (reticleMesh) reticleMesh.visible = false;
+          console.log(`[anchor] ✓ ANCHOR PLACED — UUID: ${uuid}`);
+          console.log(`[anchor]   → sending anchor:set to server...`);
+          if (presenceSocket && presenceSocket.readyState === WebSocket.OPEN) {
+            presenceSocket.send(JSON.stringify({ type: "anchor:set", uuid }));
+            presenceSocket.send(JSON.stringify({ type: "debug", message: `[anchor] ANCHOR PLACED with UUID: ${uuid}` }));
+            console.log(`[anchor]   ✓ anchor:set message sent to server`);
+          } else {
+            console.error(`[anchor]   ✗ cannot send anchor:set — socket not ready (state: ${presenceSocket?.readyState})`);
+            presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] FAILED - socket not ready` }));
+          }
+        } catch (err) {
+          placingAnchor = false;
+          const errName = (err as any)?.name || "unknown";
+          const errMsg = (err as any)?.message || String(err);
+          console.error("[anchor] ✗ PLACEMENT FAILED:", err);
+          console.log(`[anchor]   → error name: ${errName}`);
+          console.log(`[anchor]   → error message: ${errMsg}`);
+          presenceSocket?.send(JSON.stringify({ type: "debug", message: `[anchor] FAILED: ${errName} - ${errMsg}` }));
+        }
+      }
+
     });
   }
+
+  async function tryRestoreAnchor(uuid: string) {
+    if (anchorRestored) return;
+    const session = xrManager?.getSession();
+    if (!session) {
+      console.warn("[anchor] restore skipped — no active XR session yet");
+      return;
+    }
+    console.log(`[anchor] restoring persistent anchor: ${uuid}`);
+    try {
+      await (session as any).restorePersistentAnchor(uuid);
+      anchorRestored = true;
+      console.log("[anchor] anchor restored — coordinate systems are now aligned");
+    } catch (err) {
+      console.error("[anchor] restore failed:", err);
+    }
+  }
+
   if (arBtn) arBtn.onclick = () => startImmersive();
 });
 
 import type { Object3D } from "three";
+import { RingGeometry, Matrix4 } from "three";
 
 import {
   AssetManifest,

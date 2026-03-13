@@ -72,6 +72,9 @@ const wss = new WebSocketServer({ server: httpsServer });
 
 const clients = new Map();
 let currentGrabber = null;
+let sharedAnchor = null;
+let hostClientId = null;
+const sockets = new Map();
 
 function sanitizeName(raw) {
   if (!raw) return null;
@@ -113,6 +116,29 @@ function broadcastTransform() {
 function sendTransform(socket) {
   if (socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: "transform", transform: sharedTransform }));
+  }
+}
+
+function sendAnchorInfo(socket, clientName = "unknown") {
+  if (socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: "anchor", anchor: sharedAnchor }));
+    if (sharedAnchor) {
+      console.log(`  → sent anchor to ${clientName}: ${sharedAnchor.uuid} (from ${sharedAnchor.hostName})`);
+    }
+  }
+}
+
+function broadcastAnchorInfo() {
+  const payload = JSON.stringify({ type: "anchor", anchor: sharedAnchor });
+  let count = 0;
+  for (const s of wss.clients) {
+    if (s.readyState === WebSocket.OPEN) {
+      s.send(payload);
+      count++;
+    }
+  }
+  if (sharedAnchor) {
+    console.log(`Broadcast anchor to ${count} client(s): ${sharedAnchor.uuid}`);
   }
 }
 
@@ -186,6 +212,7 @@ wss.on("connection", (socket) => {
   const clientId = randomUUID();
   let assignedName = null;
 
+  sockets.set(clientId, socket);
   scheduleHeartbeat(socket);
 
   socket.on("message", (raw) => {
@@ -203,7 +230,16 @@ wss.on("connection", (socket) => {
         clients.set(clientId, cleanName);
         broadcastParticipants();
         sendTransform(socket);
-        console.log(`User logged in: ${cleanName}`);
+        if (hostClientId === null) {
+          hostClientId = clientId;
+          console.log(`User logged in: ${cleanName} [HOST]`);
+        } else {
+          console.log(`User logged in: ${cleanName} [guest]`);
+        }
+        const isHost = hostClientId === clientId;
+        socket.send(JSON.stringify({ type: "role", role: isHost ? "host" : "guest" }));
+        console.log(`  → sent role: ${isHost ? "host" : "guest"}`);
+        sendAnchorInfo(socket, cleanName);
         return;
       }
       if (parsed?.type === "transform:update") {
@@ -245,26 +281,55 @@ wss.on("connection", (socket) => {
           return;
         }
         if (currentGrabber && currentGrabber !== assignedName) {
+          console.log(`  ✗ grab:start rejected — ${assignedName}, model already grabbed by ${currentGrabber}`);
           socket.send(
             JSON.stringify({
               type: "error",
               message: "Another user is already grabbing the model.",
             })
           );
-          console.log(`Grab attempt denied for ${assignedName}, already grabbing: ${currentGrabber}`);
           return;
         }
         currentGrabber = assignedName;
+        console.log(`Model grab: ${assignedName}`);
         broadcastParticipants();
-        console.log(`User started grabbing: ${assignedName}`);
         return;
       }
       if (parsed?.type === "grab:stop") {
         if (currentGrabber === assignedName) {
+          console.log(`Model released: ${assignedName}`);
           currentGrabber = null;
           broadcastParticipants();
-          console.log(`User stopped grabbing: ${assignedName}`);
         }
+        return;
+      }
+      if (parsed?.type === "anchor:set") {
+        console.log(`\n[anchor:set] received from ${assignedName}`);
+        if (hostClientId !== clientId) {
+          console.log(`  ✗ REJECTED — ${assignedName} is not the host (host is ${clients.get(hostClientId)})`);
+          socket.send(JSON.stringify({ type: "error", message: "Only the host can set the anchor." }));
+          return;
+        }
+        const uuid = typeof parsed.uuid === "string" ? parsed.uuid.trim() : null;
+        if (!uuid || uuid.length < 8 || uuid.length > 64) {
+          console.log(`  ✗ REJECTED — invalid UUID: "${uuid}"`);
+          socket.send(JSON.stringify({ type: "error", message: "Invalid anchor UUID." }));
+          return;
+        }
+        sharedAnchor = { uuid, hostName: assignedName };
+        console.log(`  ✓ ANCHOR PLACED by ${assignedName}`);
+        console.log(`    UUID: ${uuid}`);
+        broadcastAnchorInfo();
+        return;
+      }
+      if (parsed?.type === "anchor:reset") {
+        if (hostClientId !== clientId) {
+          console.log(`  ✗ anchor:reset rejected — ${assignedName} is not the host`);
+          return;
+        }
+        console.log(`Anchor reset by ${assignedName}`);
+        sharedAnchor = null;
+        broadcastAnchorInfo();
         return;
       }
     } catch (error) {
@@ -278,13 +343,32 @@ wss.on("connection", (socket) => {
   });
 
   socket.on("close", () => {
+    sockets.delete(clientId);
     if (assignedName) {
       clients.delete(clientId);
+      const wasHost = hostClientId === clientId;
       if (currentGrabber === assignedName) {
         currentGrabber = null;
+        console.log(`  • released grab (was grabbed by ${assignedName})`);
+      }
+      if (wasHost) {
+        hostClientId = null;
+        sharedAnchor = null;
+        const remaining = [...sockets.keys()].filter(id => id !== clientId);
+        if (remaining.length > 0) {
+          hostClientId = remaining[0];
+          const newHostName = clients.get(hostClientId);
+          console.log(`User disconnected: ${assignedName} [was HOST]`);
+          console.log(`  → promoted to host: ${newHostName}`);
+          sockets.get(hostClientId)?.send(JSON.stringify({ type: "role", role: "host" }));
+          broadcastAnchorInfo();
+        } else {
+          console.log(`User disconnected: ${assignedName} [was HOST, now empty]`);
+        }
+      } else {
+        console.log(`User disconnected: ${assignedName}`);
       }
       broadcastParticipants();
-      console.log(`User disconnected: ${assignedName}`);
     }
   });
 });
