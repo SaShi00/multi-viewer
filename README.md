@@ -1,53 +1,119 @@
-# IWSDK Starter Template
+# multi-viewer
 
-This folder is a source template used by `scripts/generate-starters.cjs` to produce 8 runnable variants:
+Multi-user WebXR AR demo built with IWSDK + Vite.
 
-- `starter-<vr|ar>-<manual|metaspatial>-<ts|js>`
+Users join with a name, enter AR mode, and see the same GLTF model transform (position, rotation, scale) synced in real time through a presence server.
 
-Do not run this template directly. The generator will:
+## Features
 
-- Copy a variant-specific `src/index.ts` (see `src/index-*.ts`).
-- Install the matching Vite config from `configs/`.
-- Keep only the required metaspatial folder (renamed to `metaspatial`).
-- Prune unused assets and dev dependencies.
+- AR session entry from a simple intro screen.
+- Presence panel showing connected users.
+- Shared model transform broadcast over WebSocket.
+- Single active grabber lock to prevent conflicting edits.
+- HTTPS development servers for headset/browser compatibility.
 
-UI is defined in `ui/welcome.uikitml`; the Vite UIKitML plugin compiles it to `public/ui/welcome.json` during build in generated variants.
+## Tech Stack
 
-## Presence server
+- Vite + TypeScript
+- `@iwsdk/core` for XR world/entities/interactions
+- `three` (via `super-three` alias)
+- `ws` + Node HTTPS presence server
 
-To keep track of everyone currently logged into the AR scene, run the lightweight WebSocket server that lives in `server/index.mjs` alongside the Vite dev server.
+## Requirements
 
-1. Install dependencies (once): `npm install`
-2. Start the presence server: `npm run server` (defaults to port 9001, override with `PRESENCE_PORT`)
-3. In a second terminal launch the client: `npm run dev`
-4. If the presence service sits elsewhere, point the client to it with `VITE_PRESENCE_WS=ws://your-host:port npm run dev`
+- Node.js `>=20.19.0`
+- npm
+- A browser/headset with WebXR AR support (for immersive testing)
 
-The server logs user logins, grab starts/stops, and disconnections to the console for monitoring.
+## Quick Start
 
-### Shared model transform
+```bash
+npm install
+npm run dev
+```
 
-The same backend also stores the canonical transform (position, quaternion rotation, uniform scale) for the GLTF pile so every headset renders it in the exact spot and size. Any user grabbing the pile in AR will push updates via `transform:update`, and every client applies broadcasts instantly.
+`npm run dev` starts both:
 
-- Defaults: position `[0, 1, -2]`, rotation quaternion `[0, 0, 0, 1]`, scale `0.1`
-- Hard limits can be tuned with env vars: `TRANSFORM_POSITION_LIMIT` (meters, default 50), `TRANSFORM_SCALE_MIN` (default 0.02), `TRANSFORM_SCALE_MAX` (default 5)
-- Inspect current state via `curl http://localhost:9001` which now returns the latest transform payload
-- Only one user can grab the model at a time; the grabber's name shows "(grabbing)" in the presence panel
+- Vite app server on `https://0.0.0.0:8081`
+- Presence server on `https://0.0.0.0:9001`
 
+Open the Vite URL in your local browser or headset browser.
 
-# Android Debug Bridge
-This can communicate between laptop and vr headset for debug
-## Install adb tool
-1. Download "Download SDK Platform-Tools for Windows" from https://developer.android.com/tools/releases/platform-tools#downloads
-2. Move "platform-tools" folder location in where you want to storage.
-3. Copy this folder path
-4. Open setting app and open "Edit environment variables for your account"
-5. Navigate: User variables for YOURNAME -> Path -> Edit... -> New. Then, paste the path from the step 3.
+## Scripts
 
-## To use
-1. connect between the heatset and the laptop via usd.
-2. open terminal
-3. `adb devices` # show what andloid devices are connected in your laptop
-4. `adb reverse tcp:8081 tcp:8081` # bridge between your laptop's localhost:5173 to the vr headset (you need to visit same localhost name on any browser in the headset)
-5. `adb reverse --remove-all` # disconnect
+- `npm run dev` - runs Vite + presence server concurrently
+- `npm run server` - runs presence server only
+- `npm run build` - production build
+- `npm run preview` - preview build output
 
- adb reverse tcp:8082 tcp:8082
+## Environment Variables
+
+### Client
+
+- `VITE_PRESENCE_WS` - full WebSocket URL for presence (`ws://` or `wss://`)
+	- default: derived as `ws(s)://<host>:<page-port>/presence`
+
+### Presence Server
+
+- `PRESENCE_PORT` (default `9001`)
+- `PRESENCE_HOST` (default `0.0.0.0`)
+- `MAX_NAME_LENGTH` (default `32`)
+- `HEARTBEAT_MS` (default `30000`)
+- `TRANSFORM_POSITION_LIMIT` (default `50`)
+- `TRANSFORM_SCALE_MIN` (default `0.02`)
+- `TRANSFORM_SCALE_MAX` (default `5`)
+- `PRESENCE_SSL_KEY` - PEM content or file path
+- `PRESENCE_SSL_CERT` - PEM content or file path
+
+If TLS env vars are not provided, the server auto-generates a self-signed cert for development.
+
+## How Sync Works
+
+1. Client logs in with `login` message.
+2. Server broadcasts participant list updates.
+3. Client requests current transform via `transform:request`.
+4. Grab/move actions emit `transform:update` (throttled on client).
+5. Server validates and rebroadcasts canonical transform to all clients.
+
+The model starts with:
+
+- Position: `[0, 1, -2]`
+- Rotation: `[0, 0, 0, 1]`
+- Scale: `0.1`
+
+## Project Structure
+
+```text
+index.html
+src/index.ts
+server/index.mjs
+public/gltf/test.glb
+vite.config.ts
+```
+
+## Remote Headset Testing (ADB)
+
+If your headset is connected over USB and cannot directly access your dev host:
+
+```bash
+adb devices
+adb reverse tcp:8081 tcp:8081
+adb reverse tcp:9001 tcp:9001
+```
+
+Then open `https://localhost:8081` in the headset browser.
+
+To clear mappings:
+
+```bash
+adb reverse --remove-all
+```
+
+## Troubleshooting
+
+- Certificate warning in browser/headset:
+	- Accept the local cert for dev, or provide your own cert/key via `PRESENCE_SSL_CERT` and `PRESENCE_SSL_KEY`.
+- Presence stuck on "Connecting...":
+	- Check `npm run server` logs and verify `wss://<host>:9001` is reachable.
+- Model not syncing:
+	- Confirm all users are connected to the same presence server and that transform values are within configured limits.

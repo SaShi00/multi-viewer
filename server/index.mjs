@@ -19,6 +19,7 @@ const defaultTransform = Object.freeze({
 });
 
 let sharedTransform = cloneTransform(defaultTransform);
+let currentQrCode = null;
 
 const HOST = process.env.PRESENCE_HOST ?? process.env.HOST ?? "0.0.0.0";
 
@@ -64,6 +65,7 @@ const httpsServer = https.createServer({ key, cert }, (req, res) => {
       message: "Presence server running",
       clients: clientsSnapshot().length,
       transform: sharedTransform,
+      qrCode: currentQrCode,
     })
   );
 });
@@ -102,7 +104,11 @@ function broadcastParticipants() {
 }
 
 function broadcastTransform() {
-  const payload = JSON.stringify({ type: "transform", transform: sharedTransform });
+  const payload = JSON.stringify({
+    type: "transform",
+    transform: sharedTransform,
+    qrCode: currentQrCode,
+  });
   for (const socket of wss.clients) {
     if (socket.readyState === WebSocket.OPEN) {
       socket.send(payload);
@@ -112,7 +118,13 @@ function broadcastTransform() {
 
 function sendTransform(socket) {
   if (socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify({ type: "transform", transform: sharedTransform }));
+    socket.send(
+      JSON.stringify({
+        type: "transform",
+        transform: sharedTransform,
+        qrCode: currentQrCode,
+      })
+    );
   }
 }
 
@@ -264,6 +276,32 @@ wss.on("connection", (socket) => {
           currentGrabber = null;
           broadcastParticipants();
           console.log(`User stopped grabbing: ${assignedName}`);
+        }
+        return;
+      }
+      if (parsed?.type === "qr:scanned") {
+        if (!assignedName) {
+          socket.send(
+            JSON.stringify({
+              type: "error",
+              message: "Login is required before reporting QR scans.",
+            })
+          );
+          return;
+        }
+        const rawCode = typeof parsed.code === "string" ? parsed.code : "";
+        const code = rawCode.slice(0, 256);
+        if (code) {
+          console.log(`${assignedName} scanned QR code: ${code}`);
+        } else {
+          console.log(`${assignedName} scanned QR code`);
+        }
+        const trimmed = code.trim();
+        const nextCode = trimmed ? trimmed : null;
+        const changed = currentQrCode !== nextCode;
+        currentQrCode = nextCode;
+        if (changed) {
+          broadcastTransform();
         }
         return;
       }
